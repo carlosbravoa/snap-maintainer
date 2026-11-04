@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 import urllib.request
 from pathlib import Path
@@ -36,3 +37,17 @@ def cached_json(key: str, build: Callable[[], object], ttl: int = DEFAULT_TTL,
     tmp.write_text(json.dumps(value))
     tmp.replace(path)
     return value
+
+
+def cached_file(key: str, url: str, ttl: int = DEFAULT_TTL, refresh: bool = False,
+                timeout: int = 600) -> Path:
+    """Return the path of ``url`` downloaded into the cache, re-downloading when stale."""
+    path = cache_dir() / key
+    if not refresh and path.exists() and time.time() - path.stat().st_mtime < ttl:
+        return path
+    tmp = path.with_name(path.name + ".tmp")
+    req = urllib.request.Request(url, headers={"User-Agent": "snap-maintainer"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+    tmp.replace(path)
+    return path

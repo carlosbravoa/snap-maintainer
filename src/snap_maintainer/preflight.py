@@ -82,7 +82,7 @@ def check_unsquashfs() -> Check:
         return Check("unsquashfs", True, False, "available")
     return Check("unsquashfs", False, False, "not installed",
                  fix="sudo apt install squashfs-tools",
-                 impact="build manifests can't be read; security checks fall back to inference")
+                 impact="published snaps can't be inspected; security checks fall back to inference")
 
 
 def check_git() -> Check:

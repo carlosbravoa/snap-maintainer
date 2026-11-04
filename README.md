@@ -29,8 +29,8 @@ can also use it directly through its built-in [MCP server](#use-it-from-an-agent
   snaps' publisher: `snapcraft login`
 - The [GitHub CLI](https://cli.github.com/) `gh`, logged in: `gh auth login`
 - Optional:
-  - `unsquashfs` (package `squashfs-tools`): reads build manifests from published
-    snaps, for exact security checks.
+  - `unsquashfs` (package `squashfs-tools`): looks inside published snaps, for
+    exact or checked security results instead of inferred ones.
   - `git`: compares pinned `source-tag`s with upstream tags.
   - The `mcp` Python package: only for the MCP server (`snap-maintainer mcp`).
 
@@ -76,8 +76,8 @@ snap-maintainer check          # decide which need a rebuild or release
 snap-maintainer plan           # the steps to rebuild and release each of them
 ```
 
-The first `check` downloads Ubuntu archive and security data and the published snaps'
-manifests, so it takes a minute or two. Later runs use a cache.
+The first `check` downloads Ubuntu archive and security data and the published snaps
+themselves, so it takes a few minutes. Later runs use a cache.
 
 ## Commands
 
@@ -260,9 +260,20 @@ For security, the check is **exact** when the published snap contains a build
 manifest (`snap/manifest.yaml`). That manifest records the version of every staged
 package, so a notice counts only if the snap has an older version than the fix.
 
-Without a manifest, the check is **inferred**: it works out which packages the snap
+Without a manifest, the check is **checked**: it works out which packages the snap
 stages (its `stage-packages` plus their dependencies, minus what the base snap
-provides), and counts any notice issued after the revision was uploaded.
+provides), and counts any notice issued after the revision was built.
+
+Either way, a notice only counts if the package's files are really in the snap. The
+tool downloads each published revision once and lists its files, then looks up in
+the Ubuntu archive's Contents index which files the package ships. A package whose
+files aren't there, because the base or a content snap provides it or the build
+dropped it at prime, is reported as a note instead: rebuilding wouldn't change it.
+(The `gpu` extension removes libraries that `mesa-2404` provides, for example.)
+
+When the snap can't be downloaded, the check is **inferred**: as above, but without
+looking at the snap, so it counts notices issued after the upload and can't tell
+which packages the build left out.
 
 snapcraft writes the manifest only when building with `SNAPCRAFT_BUILD_INFO=1`.
 Launchpad and `snapcore/action-build` set it automatically; for local builds, the
@@ -271,14 +282,16 @@ plans include it in the build command.
 ## Limitations
 
 - Private snaps can't be downloaded, so their security checks are always inferred.
+- A package that the archive's Contents index doesn't list, or that ships nothing
+  but documentation, can't be looked for in the snap and is counted as present.
 - Fixes that exist only in Ubuntu Pro (ESM) are shown as notes, because a rebuild
   can't pick them up.
 - Non-security Ubuntu updates, and dependencies bundled by language plugins (pip,
   npm, cargo, go), aren't checked.
 - Repo inspection, workflow detection and branch checks only support GitHub.
-- The inferred check reads the base snap's package list from `/snap/<base>/current`.
-  If that base isn't installed locally, it may include packages the base already
-  ships.
+- The checked and inferred modes read the base snap's package list from
+  `/snap/<base>/current`. If that base isn't installed locally, the inferred mode
+  may include packages the base already ships.
 
 ## Data and privacy
 
@@ -288,8 +301,11 @@ plans include it in the build command.
   it's still used, with a warning saying how to move it.
 - Ubuntu archive and security data is cached for 24 hours in
   `~/.cache/snap-maintainer` (about 20 MB per Ubuntu release and architecture).
-- Manifests of published revisions are cached there permanently. Each public
-  revision is downloaded once.
+  The archive's Contents index, which says which files each package ships, is kept
+  for a week (about 50 MB per release and architecture). `check --refresh`
+  re-downloads all of it.
+- What each published revision contains (its file list, build time and manifest) is
+  cached there permanently. Each public revision is downloaded once and not kept.
 - Your Snap Store and GitHub logins stay with `snapcraft` and `gh`; this tool never
   reads or stores them.
 

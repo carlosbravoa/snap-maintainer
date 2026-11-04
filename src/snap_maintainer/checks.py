@@ -1,8 +1,9 @@
 """Milestone 2: decide whether each discovered snap needs a rebuild or a new release.
 
 Signals, most urgent first:
-  security  a USN was issued after the published revision was uploaded, for a
-            source package the snap stages (stage-packages + dependencies)
+  security  a USN fixes a source package the snap stages: exactly, from the
+            snap's build manifest, or inferred from stage-packages + dependencies
+            and the USN's date, counting only packages whose files are in the snap
   source    the snap's repo has commits, or declares a different version,
             since the published revision was uploaded
   upstream  a part pulls a remote git source that has moved on (newer tag than
@@ -115,6 +116,58 @@ def match_notices(notices: list[dict], sources: dict[str, dict], uploaded: datet
     return hits
 
 
+# files snapcraft leaves out of the snap; a package with nothing else can't be looked for
+_UNPRIMED = ("usr/share/doc/", "usr/share/man/", "usr/share/info/", "usr/share/lintian/",
+             "usr/share/bug/")
+
+
+def in_snap(binaries: list[str], shipped: dict[str, list[str]], files: list[str]) -> bool | None:
+    """Whether any of ``binaries`` has a file in the snap (``files``), given what each
+    one ships. None when it can't be told: a package the index doesn't list, or one
+    with only files snapcraft leaves out. Files are matched by their tail, so a
+    package moved under a prefix by ``organize`` still counts."""
+    by_name: dict[str, list[str]] = {}
+    for f in files:
+        by_name.setdefault(f.rsplit("/", 1)[-1], []).append(f)
+    decidable = False
+    for pkg in binaries:
+        paths = [p for p in shipped.get(pkg, []) if not p.startswith(_UNPRIMED)]
+        if not paths:
+            continue
+        decidable = True
+        for p in paths:
+            for f in by_name.get(p.rsplit("/", 1)[-1], ()):
+                if f == p or f.endswith("/" + p):
+                    return True
+    return False if decidable else None
+
+
+def drop_absent(hits: list[tuple[dict, str, str]], sources: dict[str, dict], files: list[str],
+                series: str, arch: str, refresh: bool, notes: list[str]) -> list[tuple[dict, str, str]]:
+    """Leave out the hits whose package has no file in the snap: the base or a content
+    snap provides it, or the build dropped it at prime, so a rebuild changes nothing."""
+    if not hits:
+        return hits
+    wanted = {b for _, src, _ in hits for b in sources[src]["binaries"]}
+    try:
+        shipped = archive.package_files(series, arch, wanted, refresh=refresh)
+    except Exception as e:  # keep the hits rather than lose the whole check
+        notes.append(f"couldn't read the {series}/{arch} Contents index ({e}); "
+                     "packages weren't checked against the snap's files")
+        return hits
+    kept = []
+    for n, src, fixed in hits:
+        if in_snap(sources[src]["binaries"], shipped, files) is False:
+            note = (f"{n['usn']} ({src}): none of its files are in the snap (the base or a "
+                    "content snap provides it, or the build dropped it), so a rebuild wouldn't "
+                    "change it")
+            if note not in notes:
+                notes.append(note)
+            continue
+        kept.append((n, src, fixed))
+    return kept
+
+
 def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
                      notes: list[str]) -> list[dict]:
     series = sy.series or snapcraft_yaml.BASE_SERIES.get(targets[0].get("base") or "")
@@ -129,34 +182,41 @@ def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
     for t in targets:
         index = archive.package_index(series, t["arch"], refresh=refresh)
         try:
-            manifest = manifests.staged_packages(name, t["revision"], t.get("download_url"))
+            snap = manifests.inspect(name, t["revision"], t.get("download_url"))
         except manifests.ManifestUnavailable as e:
-            notes.append(f"{t['arch']} r{t['revision']}: couldn't read the build manifest ({e})")
-            manifest = None
+            notes.append(f"{t['arch']} r{t['revision']}: couldn't inspect the published snap ({e})")
+            snap = None
+        manifest = snap.get("packages") if snap and snap.get("has_manifest") else None
 
         if manifest is not None:
             t["security_method"] = "manifest"
-            sources = staged_sources(manifest["packages"], index)
+            sources = staged_sources(manifest, index)
             uploaded = None
         else:
             roots = sy.stage_packages(t["arch"])
             if not roots or not t.get("uploaded"):
                 t["security_method"] = "none"
                 continue
-            t["security_method"] = "inferred"
+            t["security_method"] = "contents" if snap else "inferred"
             if exclude is None:
                 exclude = archive.base_packages(base)
                 if exclude is None:
-                    notes.append(f"{base} isn't installed locally, so its packages couldn't be "
-                                 "excluded (results may include packages the base already ships)")
+                    if snap is None:
+                        notes.append(f"{base} isn't installed locally, so its packages couldn't "
+                                     "be excluded (results may include packages the base "
+                                     "already ships)")
                     exclude = set()
             pkgs, missing = archive.closure(roots, index, exclude)
             if missing:
                 notes.append(f"{t['arch']}: not in the {series} archive: {', '.join(sorted(missing))}")
             sources = archive.sources_of(pkgs, index)
-            uploaded = _ts(t["uploaded"])
+            # the build can't have a fix published after it; the upload came later still
+            uploaded = _ts(snap["built_at"]) if snap and snap.get("built_at") else _ts(t["uploaded"])
 
-        for n, src, fixed in match_notices(notices, sources, uploaded, series, notes):
+        hits = match_notices(notices, sources, uploaded, series, notes)
+        if snap is not None:
+            hits = drop_absent(hits, sources, snap["files"], series, t["arch"], refresh, notes)
+        for n, src, fixed in hits:
             r = found.setdefault(f"{n['usn']}/{src}", {
                 "kind": "security",
                 "usn": n["usn"],

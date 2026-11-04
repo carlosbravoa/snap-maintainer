@@ -191,3 +191,94 @@ def test_source_commit_soon_after_upload_warns(monkeypatch):
 def test_source_commit_long_after_upload_no_warning(monkeypatch):
     [r] = _source(monkeypatch, _commits("2026-11-02T09:00:00Z", "2026-10-27T20:46:29Z"))
     assert "warning" not in r
+
+
+LISTING = """\
+drwxr-xr-x root/root                49 2026-10-13 13:08 squashfs-root
+drwxr-xr-x root/root                 3 2026-10-13 13:08 squashfs-root/meta
+-rw-r--r-- root/root              2747 2026-10-13 13:08 squashfs-root/meta/snap.yaml
+-rwxr-xr-x root/root              1234 2026-10-13 09:48 squashfs-root/snap/command-chain/run
+-rw-r--r-- root/root            667864 2025-09-23 13:26 squashfs-root/usr/lib/x86_64-linux-gnu/libssh.so.4.9.6
+lrwxrwxrwx root/root                16 2025-09-23 13:26 squashfs-root/usr/lib/x86_64-linux-gnu/libssh.so.4 -> libssh.so.4.9.6
+-rwxr-xr-x root/root           1234567 2025-07-02 16:23 squashfs-root/usr/sbin/nginx
+-rw-r--r-- root/root                 1 2026-10-13 13:08 squashfs-root/www/hello world.html
+"""
+
+
+def test_parse_listing_keeps_files_and_symlinks_only():
+    from snap_maintainer.manifests import parse_listing
+    assert parse_listing(LISTING) == [
+        "usr/lib/x86_64-linux-gnu/libssh.so.4.9.6",
+        "usr/lib/x86_64-linux-gnu/libssh.so.4",
+        "usr/sbin/nginx",
+        "www/hello world.html",
+    ]
+
+
+def test_parse_creation_time():
+    from datetime import datetime
+    from snap_maintainer.manifests import parse_creation_time
+    stamp = parse_creation_time("Found a valid SQUASHFS 4:0 superblock on x.snap.\n"
+                                "Creation or last append time Tue Oct 13 13:08:10 2026\n")
+    assert datetime.fromisoformat(stamp).utcoffset() is not None
+    assert parse_creation_time("no such line") is None
+
+
+def test_parse_contents_collects_wanted_packages_only():
+    lines = [
+        "bin/archdetect                                      admin/ubiquity",
+        "usr/lib/x86_64-linux-gnu/libX11.so.6                libs/libx11-6",
+        "usr/lib/x86_64-linux-gnu/libX11.so.6.4.0            libs/libx11-6",
+        "usr/share/doc/libx11-6/copyright                    libs/libx11-6,universe/libs/libx11-6-dbg",
+        "garbage line",
+    ]
+    wanted = {"libx11-6": [], "libx11-6-dbg": []}
+    archive.parse_contents(lines, wanted)
+    assert wanted["libx11-6"] == ["usr/lib/x86_64-linux-gnu/libX11.so.6",
+                                  "usr/lib/x86_64-linux-gnu/libX11.so.6.4.0",
+                                  "usr/share/doc/libx11-6/copyright"]
+    assert wanted["libx11-6-dbg"] == ["usr/share/doc/libx11-6/copyright"]
+
+
+SHIPPED = {
+    "libx11-6": ["usr/lib/x86_64-linux-gnu/libX11.so.6", "usr/share/doc/libx11-6/copyright"],
+    "libx11-data": ["usr/share/doc/libx11-data/copyright"],
+    "nginx": ["usr/sbin/nginx"],
+}
+
+
+def test_in_snap():
+    from snap_maintainer.checks import in_snap
+    files = ["usr/sbin/nginx", "lib/other.so"]
+    assert in_snap(["nginx"], SHIPPED, files) is True
+    # removed at prime (e.g. the gpu extension's cleanup): not in the snap
+    assert in_snap(["libx11-6"], SHIPPED, files) is False
+    # only files snapcraft never primes, or not in the index: can't tell
+    assert in_snap(["libx11-data"], SHIPPED, files) is None
+    assert in_snap(["unknown-pkg"], SHIPPED, files) is None
+    # one present binary is enough for the source
+    assert in_snap(["libx11-data", "nginx"], SHIPPED, files) is True
+    # moved under a prefix by `organize`
+    assert in_snap(["libx11-6"], SHIPPED, ["mesa-2404/usr/lib/x86_64-linux-gnu/libX11.so.6"]) is True
+    assert in_snap(["libx11-6"], SHIPPED, ["usr/lib/x86_64-linux-gnu/libX11.so.6.4.0"]) is False
+
+
+def test_drop_absent_notes_packages_missing_from_snap(monkeypatch):
+    from snap_maintainer.checks import drop_absent
+    monkeypatch.setattr(archive, "package_files", lambda series, arch, pkgs, refresh=False:
+                        {p: SHIPPED[p] for p in pkgs if p in SHIPPED})
+    sources = {"nginx": {"binaries": ["nginx"]}, "libx11": {"binaries": ["libx11-6", "libx11-data"]}}
+    hits = [(NOTICES[1], "nginx", "1"), (NOTICES[2], "libx11", "2")]
+    notes: list = []
+    kept = drop_absent(hits, sources, ["usr/sbin/nginx"], "noble", "amd64", False, notes)
+    assert [src for _, src, _ in kept] == ["nginx"]
+    assert len(notes) == 1 and notes[0].startswith("USN-4-1 (libx11): none of its files are in the snap")
+
+
+def test_match_notices_build_time_counts_notices_before_upload():
+    from datetime import datetime, timezone
+    from snap_maintainer.checks import match_notices
+    srcs = archive.sources_of({"nginx"}, _index())
+    # built before USN-2-1 was issued, uploaded after it: the build can't have the fix
+    built = datetime(2025, 12, 31, tzinfo=timezone.utc)
+    assert [h[0]["usn"] for h in match_notices(NOTICES, srcs, built, "noble", [])] == ["USN-2-1", "USN-3-1"]

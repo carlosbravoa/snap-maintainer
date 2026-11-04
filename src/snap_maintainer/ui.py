@@ -256,6 +256,8 @@ def _method_text(targets: list[dict]) -> Text:
         return Text("partly exact", style="yellow")
     if methods == {"none"}:
         return Text("nothing staged", style="grey50")
+    if "inferred" not in methods:
+        return Text("~ checked", style="grey50")  # against the snap's files and build time
     return Text("~ inferred", style="grey50")
 
 

@@ -1,22 +1,29 @@
 """Ubuntu archive metadata: which binary packages a snap stages, and their source packages.
 
-snapcraft doesn't record staged package versions in the snap any more, so we
-reconstruct *which* packages are in it: the stage-packages plus their
-Depends/Pre-Depends closure, minus what the base snap already ships (craft-parts
-leaves those out too).
+Without a build manifest, the snap doesn't record which packages it stages, so we
+reconstruct it: the stage-packages plus their Depends/Pre-Depends closure, minus
+what the base snap already ships (craft-parts leaves those out too). The archive's
+Contents index then says which files each package ships, so a package only counts
+when its files are really in the published snap.
 """
 
 from __future__ import annotations
 
+import gzip
+import json
 import lzma
 import re
 from pathlib import Path
 
 from snap_maintainer import debver
-from snap_maintainer.cache import cached_json, fetch
+from snap_maintainer.cache import cache_dir, cached_file, cached_json, fetch
 
 COMPONENTS = ("main", "universe", "restricted", "multiverse")
 POCKETS = ("", "-updates", "-security")
+
+# Which files a package ships hardly ever changes between updates, so the release
+# pocket's Contents index (about 50 MB) is enough, and can be kept for a while.
+CONTENTS_TTL = 7 * 24 * 3600
 
 
 def _mirror(arch: str) -> str:
@@ -141,3 +148,43 @@ def sources_of(packages: set[str], index: dict) -> dict[str, dict]:
     for entry in out.values():
         entry["binaries"].sort()
     return out
+
+
+def parse_contents(lines, wanted: dict[str, list[str]]) -> None:
+    """Collect into ``wanted`` = {package: [paths]} the files a Contents index lists
+    for those packages. Lines are ``path  comp/section/pkg,comp/pkg2``."""
+    for line in lines:
+        parts = line.rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        path, owners = parts
+        for owner in owners.split(","):
+            name = owner.rsplit("/", 1)[-1]
+            if name in wanted:
+                wanted[name].append(path)
+
+
+def package_files(series: str, arch: str, packages: set[str],
+                  refresh: bool = False) -> dict[str, list[str]]:
+    """{package: [paths it ships]} for the given packages, from the Contents index of
+    the release pocket. Packages the index doesn't list are left out.
+
+    The index is scanned once per package: what it says is kept next to it."""
+    url = f"{_mirror(arch)}/dists/{series}/Contents-{arch}.gz"
+    gz = cached_file(f"contents-{series}-{arch}.gz", url, ttl=CONTENTS_TTL, refresh=refresh)
+    stamp = gz.stat().st_mtime
+    side = cache_dir() / f"contents-{series}-{arch}.json"
+    known: dict[str, list[str]] = {}
+    if side.exists():
+        data = json.loads(side.read_text())
+        if data.get("stamp") == stamp:
+            known = data["packages"]
+    missing = {p: [] for p in packages if p not in known}
+    if missing:
+        with gzip.open(gz, "rt", encoding="utf-8", errors="replace") as f:
+            parse_contents(f, missing)
+        known.update(missing)  # an empty list remembers that the index doesn't list it
+        tmp = side.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"stamp": stamp, "packages": known}))
+        tmp.replace(side)
+    return {p: known[p] for p in packages if known.get(p)}
