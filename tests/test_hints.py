@@ -75,9 +75,10 @@ def test_plans_filter_and_order():
         "ok": _entry("ok", checks.VERDICT_OK, reasons=()),
         "upd": _entry("upd", checks.VERDICT_UPDATE, reasons=(SRC,)),
         "reb": _entry("reb"),
+        "wait": _entry("wait", checks.VERDICT_LATER),
     }
     assert [p["snap"] for p in hints.plans(snaps)] == ["reb", "upd"]
-    assert [p["snap"] for p in hints.plans(snaps, include_all=True)] == ["reb", "upd", "ok"]
+    assert [p["snap"] for p in hints.plans(snaps, include_all=True)] == ["reb", "upd", "wait", "ok"]
     assert [p["snap"] for p in hints.plans(snaps, ["ok"])] == ["ok"]  # named snaps always shown
 
 
@@ -86,3 +87,19 @@ def test_markdown():
     assert md.startswith("# Snap rebuild plan") and "## reb (rebuild)" in md
     assert "```sh" in md and "snap-maintainer check reb" in md
     assert "Nothing needs a rebuild" in hints.to_markdown([])
+
+
+def test_markdown_lists_notices_with_links():
+    sec = {**SEC, "summary": "Nginx could crash.", "cves": ["CVE-2026-1"], "urgency": "now",
+           "urgency_why": "nginx is in your stage-packages"}
+    md = hints.to_markdown([hints.plan(_entry(reasons=(sec,)))])
+    assert ("- [USN-1-1](https://ubuntu.com/security/notices/USN-1-1) (nginx; Medium; nginx is in "
+            "your stage-packages): Nginx could crash. CVE-2026-1") in md
+
+
+def test_plan_warns_when_the_repo_is_behind():
+    e = _entry(version="2.1.1")
+    e["update_check"]["repo_behind"] = "2.0.0"
+    p = hints.plan(e)
+    assert "would be a downgrade" in p["notes"][0]
+    assert not any("No code changes" in n for n in p["notes"])

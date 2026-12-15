@@ -3,9 +3,11 @@
 Signals, most urgent first:
   security  a USN fixes a source package the snap stages: exactly, from the
             snap's build manifest, or inferred from stage-packages + dependencies
-            and the USN's date, counting only packages whose files are in the snap
+            and the USN's date, counting only packages whose files are in the snap.
+            Each one is urgent (rebuild now) or can wait for the next release.
   source    the snap's repo has commits, or declares a different version,
-            since the published revision was uploaded
+            since the published revision was uploaded. Changes that can't affect
+            the snap (docs, tests, CI), or that are probably the uploaded one, are notes
   upstream  a part pulls a remote git source that has moved on (newer tag than
             the pinned source-tag, or new commits on the tracked branch)
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -22,8 +25,9 @@ from snap_maintainer import archive, debver, manifests, repo as repo_mod, snapcr
 
 RISK_ORDER = ("stable", "candidate", "beta", "edge")
 
-VERDICT_REBUILD = "rebuild"  # security fixes waiting
+VERDICT_REBUILD = "rebuild"  # urgent security fixes waiting
 VERDICT_UPDATE = "update-available"  # new code or upstream release
+VERDICT_LATER = "rebuild-later"  # only security fixes that can wait for the next release
 VERDICT_OK = "up-to-date"
 VERDICT_UNKNOWN = "unknown"
 VERDICT_UNPUBLISHED = "unpublished"
@@ -31,6 +35,20 @@ VERDICT_UNPUBLISHED = "unpublished"
 # commits this close after an upload may be the very change that was uploaded
 # (built from the working tree, committed afterwards)
 SAME_CHANGE_WINDOW_S = 24 * 3600
+
+# a fix that could wait for the next release stops waiting after this long
+URGENT_AFTER_DAYS = 60
+URGENT_SEVERITIES = ("critical", "high")
+
+# top-level paths that don't end up in a snap, unless a part packages them
+_IGNORED_DIRS = ("docs", "doc", "tests", "test", "store", "screenshots", ".github", ".gitlab")
+_IGNORED_FILES = re.compile(
+    r"^([^/]+\.(md|rst)|LICENSE|COPYING|\.gitignore|\.gitattributes|\.editorconfig|"
+    r"\.gitlab-ci\.yml|\.travis\.yml)$", re.I)
+# snapcraft.yaml keys that only change the store listing
+_LINK_KEYS = ("website", "source-code", "issues", "contact", "donation")
+# GitHub's compare API lists at most this many files
+_COMPARE_MAX_FILES = 300
 
 
 def _ts(s: str) -> datetime:
@@ -168,6 +186,70 @@ def drop_absent(hits: list[tuple[dict, str, str]], sources: dict[str, dict], fil
     return kept
 
 
+def notice_covers(binaries: list[str], listed: list[str], shipped: dict[str, list[str]],
+                  files: list[str] | None) -> bool | None:
+    """Whether a notice's own package list (``listed``) names one of ``binaries``.
+
+    None when the list says nothing useful: it's empty, or it names only packages
+    without files, such as a metapackage standing in for the library it installs.
+    False is a hint, not proof, so it lowers a notice's priority but never hides it."""
+    present = [b for b in binaries if files is None or in_snap([b], shipped, files) is not False]
+    if set(present) & set(listed):
+        return True
+    if not any(not p.startswith(_UNPRIMED) for b in listed for p in shipped.get(b, [])):
+        return None
+    return False
+
+
+def add_details(reasons: list[dict], series: str, files: dict[str, list[str] | None],
+                refresh: bool, notes: list[str]) -> None:
+    """Add each notice's CVEs, summary and whether it names the staged packages.
+    ``files`` has the snap's file list per architecture (None when unknown)."""
+    failed = []
+    for r in reasons:
+        r["url"] = usn.NOTICE_URL.format(usn=r["usn"])
+        r.update(cves=[], summary=None, listed=[], covers=None)
+        try:
+            d = usn.details(r["usn"], refresh=refresh)
+        except Exception:  # extra detail only: the notice still counts
+            failed.append(r["usn"])
+            continue
+        r["cves"], r["summary"] = d["cves"], d["summary"]
+        r["listed"] = d["listed"].get(series, {}).get(r["source"], [])
+    if failed:
+        notes.append(f"couldn't get the details of {', '.join(sorted(set(failed)))} from ubuntu.com")
+    for arch in {a for r in reasons for a in r["arches"]}:
+        rs = [r for r in reasons if arch in r["arches"] and r["listed"]]
+        if not rs:
+            continue
+        try:
+            shipped = archive.package_files(
+                series, arch, {b for r in rs for b in r["binaries"] + r["listed"]})
+        except Exception:
+            continue  # drop_absent already noted it
+        for r in rs:
+            covers = notice_covers(r["binaries"], r["listed"], shipped, files.get(arch))
+            # one affected architecture is enough; otherwise unknown beats "not named"
+            if r["covers"] is not True:
+                known = [c for c in (r["covers"], covers) if c is not None]
+                r["covers"] = True if covers else (False if known else None)
+
+
+def urgency(r: dict, roots: set[str], now: datetime) -> tuple[str, str]:
+    """("now" or "later", why) for a security reason."""
+    if (r.get("severity") or "").lower() in URGENT_SEVERITIES:
+        return "now", f"{r['severity']} severity"
+    if r.get("covers") is False:
+        return "later", f"the notice names {', '.join(r['listed'][:3])}, not what this snap stages"
+    direct = sorted(roots & set(r["binaries"]))
+    if direct:
+        return "now", f"{', '.join(direct)} is in your stage-packages"
+    days = (now - _ts(r["issued"])).days
+    if days >= URGENT_AFTER_DAYS:
+        return "now", f"waiting for {days} days"
+    return "later", "pulled in as a dependency"
+
+
 def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
                      notes: list[str]) -> list[dict]:
     series = sy.series or snapcraft_yaml.BASE_SERIES.get(targets[0].get("base") or "")
@@ -179,6 +261,8 @@ def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
     exclude = None
 
     found: dict[str, dict] = {}
+    files: dict[str, list[str] | None] = {}
+    staged_roots: set[str] = set()
     for t in targets:
         index = archive.package_index(series, t["arch"], refresh=refresh)
         try:
@@ -186,6 +270,8 @@ def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
         except manifests.ManifestUnavailable as e:
             notes.append(f"{t['arch']} r{t['revision']}: couldn't inspect the published snap ({e})")
             snap = None
+        files[t["arch"]] = snap["files"] if snap else None
+        staged_roots.update(sy.stage_packages(t["arch"]))
         manifest = snap.get("packages") if snap and snap.get("has_manifest") else None
 
         if manifest is not None:
@@ -231,10 +317,85 @@ def security_reasons(name: str, sy, targets: list[dict], refresh: bool,
                 "method": t["security_method"],
             })
             r["arches"].append(t["arch"])
-    return sorted(found.values(), key=lambda r: r["issued"], reverse=True)
+    reasons = sorted(found.values(), key=lambda r: r["issued"], reverse=True)
+    add_details(reasons, series, files, refresh, notes)
+    now = datetime.now(timezone.utc)
+    for r in reasons:
+        r["urgency"], r["urgency_why"] = urgency(r, staged_roots, now)
+    return sorted(reasons, key=lambda r: r["urgency"] != "now")  # stable: newest first within
 
 
-def source_reasons(repo: dict, sy, targets: list[dict]) -> list[dict]:
+def affects_snap(path: str, sy) -> bool:
+    """Whether a changed repo file could change the snap. Docs, tests, CI and store art
+    can't, unless a part takes its source from there or dumps the whole repo."""
+    for part in (sy.raw.get("parts") or {}).values():
+        src = (part or {}).get("source")
+        if not isinstance(src, str) or "://" in src:
+            continue
+        src = posixpath.normpath(src)
+        if src == "." and part.get("plugin") == "dump":
+            return True
+        if src != "." and (path == src or path.startswith(src + "/")):
+            return True
+    top, sep, _ = path.partition("/")
+    return not ((sep and top in _IGNORED_DIRS) or _IGNORED_FILES.match(path))
+
+
+def _read_yaml(repo: dict, ref: str) -> tuple[int, str]:
+    return repo_mod.run_gh([
+        "api", "-H", "Accept: application/vnd.github.raw",
+        f"repos/{repo['owner']}/{repo['name']}/contents/{repo['snapcraft_yaml']}?ref={ref}",
+    ])
+
+
+def irrelevant_changes(repo: dict, sy, commits: list[dict]) -> str | None:
+    """What the commits changed, when none of it can affect the snap. None when it
+    can, or when that can't be told."""
+    parents = commits[-1].get("parents") or []
+    if not parents or len(commits) == 100:  # 100: a full page, so there may be more
+        return None
+    base = parents[0]["sha"]
+    code, out = repo_mod.run_gh([
+        "api", f"repos/{repo['owner']}/{repo['name']}/compare/{base}...{commits[0]['sha']}",
+        "--jq", "{n: (.files | length), files: [.files[] | .filename, (.previous_filename // empty)]}",
+    ])
+    if code != 0:
+        return None
+    changed = json.loads(out)
+    if changed["n"] >= _COMPARE_MAX_FILES:
+        return None
+    relevant = {f for f in changed["files"] if affects_snap(f, sy)}
+    if not relevant:
+        return "only docs, tests, CI or store files"
+    if relevant != {repo["snapcraft_yaml"]}:
+        return None
+    code, text = _read_yaml(repo, base)
+    if code != 0:
+        return None
+    try:
+        before = snapcraft_yaml.parse(text).raw
+    except Exception:
+        return None
+
+    def rest(raw: dict) -> dict:
+        return {k: v for k, v in raw.items() if k not in _LINK_KEYS}
+
+    return "only links in snapcraft.yaml" if rest(before) == rest(sy.raw) else None
+
+
+def repo_is_behind(declared: str, published: str) -> bool:
+    """Whether ``declared`` is an older version than ``published``. False when the two
+    can't be ordered, e.g. a commit hash."""
+    a, b = declared.removeprefix("v"), published.removeprefix("v")
+    if not (re.match(r"\d+(\.|$)", a) and re.match(r"\d+(\.|$)", b)):
+        return False
+    try:
+        return debver.compare(a, b) < 0
+    except ValueError:
+        return False
+
+
+def source_reasons(repo: dict, sy, targets: list[dict], notes: list[str]) -> list[dict]:
     reasons = []
     ref = targets[0]
     since = min(t["uploaded"] for t in targets if t.get("uploaded"))
@@ -258,16 +419,23 @@ def source_reasons(repo: dict, sy, targets: list[dict]) -> list[dict]:
                 ],
             }
             if (_ts(last) - _ts(since)).total_seconds() <= SAME_CHANGE_WINDOW_S:
-                reason["warning"] = (
-                    f"{len(commits)} commit(s) after the upload: last commit at {_hm(last)}, "
-                    f"snap uploaded at {_hm(since)}"
+                notes.append(
+                    f"{len(commits)} commit(s) within a day of the upload, probably what was "
+                    f"uploaded: last commit at {_hm(last)}, snap uploaded at {_hm(since)}"
                 )
-            reasons.append(reason)
+            elif what := irrelevant_changes(repo, sy, commits):
+                notes.append(f"{reason['detail']}, but they change {what}")
+            else:
+                reasons.append(reason)
     if sy.version and ref.get("version") and sy.version != ref["version"]:
-        reasons.append({
-            "kind": "source",
-            "detail": f"repo declares version {sy.version}, {ref['risk']} has {ref['version']}",
-        })
+        if repo_is_behind(sy.version, ref["version"]):
+            notes.append(f"{ref['risk']} has {ref['version']}, but the repo declares the older "
+                         f"{sy.version}: is there work that wasn't pushed?")
+        else:
+            reasons.append({
+                "kind": "source",
+                "detail": f"repo declares version {sy.version}, {ref['risk']} has {ref['version']}",
+            })
     return reasons
 
 
@@ -346,6 +514,11 @@ def upstream_reasons(sy, targets: list[dict], notes: list[str]) -> list[dict]:
     return reasons
 
 
+def lacks_manifest(targets: list[dict] | None) -> bool:
+    """Whether a published revision was seen to have no build manifest."""
+    return any(t.get("security_method") == "contents" for t in targets or [])
+
+
 def check_snap(entry: dict, refresh: bool = False) -> dict:
     result = {"checked_at": _now(), "verdict": VERDICT_UNKNOWN, "reasons": [], "notes": [],
               "targets": []}
@@ -381,11 +554,7 @@ def check_snap(entry: dict, refresh: bool = False) -> dict:
         notes.append("couldn't determine when the published revisions were uploaded")
         return result
 
-    code, text = repo_mod.run_gh([
-        "api", "-H", "Accept: application/vnd.github.raw",
-        f"repos/{repo['owner']}/{repo['name']}/contents/{repo['snapcraft_yaml']}"
-        f"?ref={repo['default_branch']}",
-    ])
+    code, text = _read_yaml(repo, repo["default_branch"])
     if code != 0:
         notes.append(f"couldn't read {repo['snapcraft_yaml']}: {text.strip()[:200]}")
         return result
@@ -395,9 +564,13 @@ def check_snap(entry: dict, refresh: bool = False) -> dict:
         notes.append(f"couldn't parse {repo['snapcraft_yaml']}: {e}")
         return result
 
+    published = targets[0].get("version")
+    if sy.version and published and repo_is_behind(sy.version, published):
+        result["repo_behind"] = sy.version  # building from the repo would be a downgrade
+
     reasons = result["reasons"]
     for step in (lambda: security_reasons(entry["name"], sy, targets, refresh, notes),
-                 lambda: source_reasons(repo, sy, targets),
+                 lambda: source_reasons(repo, sy, targets, notes),
                  lambda: upstream_reasons(sy, targets, notes)):
         try:
             reasons.extend(step())
@@ -406,10 +579,12 @@ def check_snap(entry: dict, refresh: bool = False) -> dict:
     result["targets"] = summarize_targets()
 
     kinds = {r["kind"] for r in reasons}
-    if "security" in kinds:
+    if any(r.get("urgency") == "now" for r in reasons):
         result["verdict"] = VERDICT_REBUILD
-    elif kinds:
+    elif kinds - {"security"}:
         result["verdict"] = VERDICT_UPDATE
+    elif kinds:
+        result["verdict"] = VERDICT_LATER
     elif not any(n.startswith("check failed") for n in notes):
         result["verdict"] = VERDICT_OK
     return result

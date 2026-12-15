@@ -21,6 +21,7 @@ err = Console(stderr=True)
 VERDICT_STYLE = {
     checks.VERDICT_REBUILD: ("bold white on red", "REBUILD", "red"),
     checks.VERDICT_UPDATE: ("bold black on yellow", "UPDATE", "yellow"),
+    checks.VERDICT_LATER: ("bold black on cyan", "NEXT RELEASE", "cyan"),
     checks.VERDICT_OK: ("bold black on green", "UP TO DATE", "green"),
     checks.VERDICT_UNKNOWN: ("bold white on magenta", "UNKNOWN", "magenta"),
     checks.VERDICT_UNPUBLISHED: ("bold white on grey37", "UNPUBLISHED", "grey50"),
@@ -314,10 +315,41 @@ def check_report(snaps: dict[str, dict], verbose: bool = False) -> None:
         panel = _detail_panel(name, res, verbose)
         if panel:
             out.print(panel)
+    estimated = [n for n in order if checks.lacks_manifest(snaps[n]["update_check"]["targets"])]
+    if estimated:
+        out.print(f"[yellow]![/] No build manifest in [bold]{', '.join(estimated)}[/], so their "
+                  "security results are estimates. Build with [cyan]SNAPCRAFT_BUILD_INFO=1[/] "
+                  "next time for exact ones.")
     hint = "[grey50]Run [cyan]snap-maintainer plan[/] for the steps to rebuild and release"
     if not verbose:
         hint += ", or [cyan]-v[/] for every notice and note"
     out.print(hint + ".[/]")
+
+
+def _notice_list(sec: list[dict]) -> Table:
+    """Every notice with its priority, summary, CVEs and full link."""
+    g = Table.grid(padding=(0, 2))
+    g.add_column(width=10, no_wrap=True)
+    g.add_column(overflow="fold")
+    for r in sec:
+        sev = r.get("severity") or "?"
+        now = r.get("urgency") != "later"
+        head = Text.assemble((r["source"], "bold"), "  ",
+                             (sev, SEVERITY_STYLE.get(sev.lower(), "white")), "  ")
+        if r.get("staged_version"):
+            head.append(r["staged_version"], style="red").append(" → ", style="grey50")
+        head.append(r["fixed_version"], style="green").append(f"  {r['issued'][:10]}", style="grey50")
+        body = [head]
+        if r.get("urgency_why"):
+            body.append(Text(r["urgency_why"], style="grey50"))
+        if r.get("summary"):
+            body.append(Text(r["summary"]))
+        if r.get("cves"):
+            body.append(Text(", ".join(r["cves"]), style="grey50"))
+        url = r.get("url") or f"https://ubuntu.com/security/notices/{r['usn']}"
+        body.append(Text(url, style=f"cyan link {url}"))
+        g.add_row(Text("● now" if now else "○ later", style="red" if now else "cyan"), Group(*body))
+    return g
 
 
 def _detail_panel(name: str, res: dict, verbose: bool) -> Panel | None:
@@ -330,8 +362,10 @@ def _detail_panel(name: str, res: dict, verbose: bool) -> Panel | None:
     parts = []
 
     sec = [r for r in reasons if r["kind"] == "security"]
-    if sec:
-        limit = len(sec) if verbose else 4
+    if sec and verbose:
+        parts.append(_notice_list(sec))
+    elif sec:
+        limit = 4
         # fixed widths so the columns line up from one box to the next
         t = Table(box=None, pad_edge=False, show_header=True, header_style="grey50", expand=False)
         t.add_column("Notice", width=11, no_wrap=True)
@@ -363,8 +397,6 @@ def _detail_panel(name: str, res: dict, verbose: bool) -> Panel | None:
             continue
         icon = "✎" if r["kind"] == "source" else "⬆"
         grid.add_row(Text(f"{icon} {r['kind']}", style="yellow"), r["detail"])
-        if r.get("warning"):
-            grid.add_row("", Text(f"⚠ {r['warning']}", style="yellow italic"))
         for cm in (r.get("commits") or [])[:limit]:
             msg = cm["message"] if len(cm["message"]) <= 72 else cm["message"][:71] + "…"
             grid.add_row("", Text.assemble((cm["sha"][:7], "cyan"), "  ", msg))
@@ -386,9 +418,16 @@ def _detail_panel(name: str, res: dict, verbose: bool) -> Panel | None:
 
 # ---------------------------------------------------------------- rebuild plans
 
+def can_wait(names: list[str]) -> None:
+    if names:
+        out.print(f"[cyan]○[/] Security fixes that can wait for the next release: "
+                  f"[bold]{', '.join(names)}[/]. [grey50]Name a snap, or use [cyan]--all[/], "
+                  "to see its plan.[/]")
+
+
 def plan_report(items: list[dict], builds: dict[str, dict]) -> None:
     if not items:
-        out.print("[green]✓[/] Nothing needs a rebuild or release. "
+        out.print("[green]✓[/] Nothing needs a rebuild or release now. "
                   "[grey50](Run [cyan]snap-maintainer check[/] to refresh the verdicts.)[/]")
         return
     for p in items:
@@ -403,6 +442,12 @@ def _plan_panel(p: dict, build: dict | None) -> Panel:
     grid.add_column(overflow="fold")
     for i, w in enumerate(p["why"]):
         grid.add_row("why" if i == 0 else "", w)
+    for i, n in enumerate(p["notices"]):
+        line = Text(n["url"], style=f"cyan link {n['url']}").append(f"  {n['source']}", style="bold")
+        if n["cves"]:
+            more = f" +{len(n['cves']) - 2}" if len(n["cves"]) > 2 else ""
+            line.append(f"  {', '.join(n['cves'][:2])}{more}", style="grey50")
+        grid.add_row("notices" if i == 0 else "", line)
     grid.add_row("builds via", build_cell(build))
     target = Text(p["channels"], style="bold").append(f"  {' '.join(p['arches'])}", style="grey50")
     if p["published_version"]:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import platform
 
-from snap_maintainer import checks
+from snap_maintainer import checks, usn
 
 NEEDS_WORK = (checks.VERDICT_REBUILD, checks.VERDICT_UPDATE)
 
@@ -31,9 +31,22 @@ def _why(res: dict) -> list[str]:
     if sec:
         pkgs = sorted({r["source"] for r in sec})
         out.append(f"{len(sec)} security notice(s) for {', '.join(pkgs)}")
-    out += [r["detail"] + (f" ({r['warning']})" if r.get("warning") else "")
-            for r in reasons if r["kind"] in ("source", "upstream")]
+    out += [r["detail"] for r in reasons if r["kind"] in ("source", "upstream")]
     return out
+
+
+def _notices(res: dict) -> list[dict]:
+    """The security notices behind a plan, urgent ones first."""
+    return [{
+        "usn": r["usn"],
+        "url": r.get("url") or usn.NOTICE_URL.format(usn=r["usn"]),
+        "source": r["source"],
+        "severity": r.get("severity"),
+        "summary": r.get("summary") or r.get("title"),
+        "cves": r.get("cves") or [],
+        "urgency": r.get("urgency"),
+        "urgency_why": r.get("urgency_why"),
+    } for r in res.get("reasons", []) if r["kind"] == "security"]
 
 
 def _step(title: str, commands: list[str] | None = None, note: str | None = None) -> dict:
@@ -71,6 +84,7 @@ def plan(entry: dict) -> dict:
         "snap": name,
         "verdict": res.get("verdict"),
         "why": _why(res),
+        "notices": _notices(res),
         "builder": build.get("method"),
         "builder_detail": build.get("evidence"),
         "channels": channels,
@@ -82,7 +96,12 @@ def plan(entry: dict) -> dict:
     }
     steps, notes = p["steps"], p["notes"]
 
-    if security_only:
+    if res.get("repo_behind"):
+        notes.append(f"Don't build from the repo yet: it declares {res['repo_behind']}, older than "
+                     f"the published {p['published_version']}, so the release would be a downgrade. "
+                     "Push the published version's source first.")
+        file_version = None
+    elif security_only:
         notes.append("No code changes are needed: rebuilding picks up the fixed packages "
                      "from the Ubuntu archive. Keeping the same version is fine.")
     elif reasons:
@@ -177,13 +196,13 @@ def plan(entry: dict) -> dict:
 
 def plans(snaps: dict[str, dict], names: list[str] | None = None,
           include_all: bool = False) -> list[dict]:
-    """Plans for the named snaps, or for every snap whose verdict needs work."""
+    """Plans for the named snaps, or for every snap whose verdict needs work now."""
     out = []
     for name in names or sorted(snaps):
         verdict = (snaps[name].get("update_check") or {}).get("verdict")
         if names or include_all or verdict in NEEDS_WORK:
             out.append(plan(snaps[name]))
-    order = [checks.VERDICT_REBUILD, checks.VERDICT_UPDATE]
+    order = [checks.VERDICT_REBUILD, checks.VERDICT_UPDATE, checks.VERDICT_LATER]
     return sorted(out, key=lambda p: (order.index(p["verdict"]) if p["verdict"] in order else 9,
                                       p["snap"]))
 
@@ -197,6 +216,14 @@ def to_markdown(items: list[dict]) -> str:
         lines += [f"## {p['snap']} ({verdict})", ""]
         if p["why"]:
             lines += ["Why:", ""] + [f"- {w}" for w in p["why"]] + [""]
+        if p["notices"]:
+            lines += ["Security notices:", ""]
+            for n in p["notices"]:
+                facts = [n["source"], n["severity"], n["urgency_why"]]
+                lines.append(f"- [{n['usn']}]({n['url']}) ({'; '.join(f for f in facts if f)})"
+                             + (f": {n['summary']}" if n["summary"] else "")
+                             + (f" {', '.join(n['cves'])}" if n["cves"] else ""))
+            lines.append("")
         builder = p["builder_detail"] or p["builder"]
         lines += [f"Builder: {p['builder']} ({builder})  ",
                   f"Release to: `{p['channels']}` for {', '.join(p['arches'])}"

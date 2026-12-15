@@ -94,6 +94,9 @@ def _plan(args) -> int:
         print(hints.to_markdown(items))
     else:
         ui.plan_report(items, {n: s.get("build") for n, s in snaps.items()})
+        shown = {p["snap"] for p in items}
+        ui.can_wait([n for n in sorted(snaps) if not args.snaps and n not in shown
+                     and (snaps[n].get("update_check") or {}).get("verdict") == checks.VERDICT_LATER])
     return 0
 
 
@@ -149,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
                                      "(runs nothing)")
     pl.add_argument("snaps", nargs="*", help="only these snaps (default: every snap whose "
                                              "last check says rebuild or update)")
-    pl.add_argument("--all", action="store_true", help="include snaps that are up to date")
+    pl.add_argument("--all", action="store_true", help="include snaps that are up to date "
+                                                      "or can wait for their next release")
     fmt = pl.add_mutually_exclusive_group()
     fmt.add_argument("--markdown", action="store_true", help="print Markdown (for an issue or an agent)")
     fmt.add_argument("--json", action="store_true", help="print JSON")

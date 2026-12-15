@@ -84,8 +84,8 @@ themselves, so it takes a few minutes. Later runs use a cache.
 | Command | What it does |
 |---|---|
 | `discover [snaps...]` | Lists the snaps registered to your account, their channels, source repos and builders, and saves them to the inventory. Prompts for a repo it can't find (`--no-input` to skip). |
-| `check [snaps...]` | Gives each snap a verdict, `rebuild`, `update` or `up to date`, with the reasons. `-v` shows every notice, commit and note; `--refresh` re-downloads cached Ubuntu data. |
-| `plan [snaps...]` | Shows the steps to rebuild and release every snap that needs it, or just the named ones. `--all` includes up-to-date snaps; `--markdown` and `--json` print it for an issue, an agent or a script. Runs nothing. |
+| `check [snaps...]` | Gives each snap a verdict, `rebuild`, `update`, `next release` or `up to date`, with the reasons. `-v` shows every notice with its CVEs, summary and link, and every commit and note; `--refresh` re-downloads cached Ubuntu data. |
+| `plan [snaps...]` | Shows the steps to rebuild and release every snap that needs it, or just the named ones. `--all` includes snaps that are up to date or can wait for their next release; `--markdown` and `--json` print it for an issue, an agent or a script. Runs nothing. |
 | `show [--json]` | Prints the inventory without contacting anything. |
 | `set-repo <snap> <url>` | Sets a snap's source repo by hand. |
 | `set-build <snap> <method> [--workflow FILE]` | Sets how a snap is built: `github-workflow`, `launchpad`, `local` or `manual`. |
@@ -252,9 +252,30 @@ builds. The candidates that weren't chosen are kept in the inventory.
 
 | Signal | Verdict | When |
 |---|---|---|
-| Security | `rebuild` | A [Ubuntu Security Notice](https://ubuntu.com/security/notices) fixes a package the snap stages, and the fix is in the public Ubuntu archive. |
+| Security | `rebuild` or `next release` | A [Ubuntu Security Notice](https://ubuntu.com/security/notices) fixes a package the snap stages, and the fix is in the public Ubuntu archive. |
 | Source | `update` | The repo has commits since the revision was uploaded, or `snapcraft.yaml` declares a different version. |
 | Upstream | `update` | A part's git source has a newer tag than its `source-tag`, or new commits on the branch it tracks (GitHub only). |
+
+A security fix means `rebuild` when any of these is true, and `next release` otherwise:
+
+- Its severity is High or Critical.
+- It fixes a package listed in your `stage-packages`, not just a dependency.
+- The notice is more than 60 days old.
+
+Some notices name only other packages built from the same source: a `gcc-14` notice
+about the compiler, say, when the snap has only `libgomp1`. Those are `next release`
+unless they're High or Critical. They're never hidden, because the notice's package list
+isn't always complete. A snap that also has unreleased changes is an `update`, unless a
+fix is urgent.
+
+Some source changes are shown as notes (with `-v`) and don't affect the verdict:
+
+- Commits that are all within a day of the upload: they're probably what you uploaded.
+  A real fix pushed that soon after a release is also treated this way.
+- Commits that only change docs, tests, CI files or `store/`, unless a part packages
+  them, or only the links in `snapcraft.yaml`.
+- A repo that declares an older version than the published one. `plan` then warns that
+  building from it would be a downgrade.
 
 For security, the check is **exact** when the published snap contains a build
 manifest (`snap/manifest.yaml`). That manifest records the version of every staged
@@ -299,6 +320,8 @@ plans include it in the build command.
   file given with `-i`, or `SNAP_MAINTAINER_INVENTORY`. Versions up to 0.1.3 wrote
   `inventory.json` to the current directory; if one is there and the new file isn't,
   it's still used, with a warning saying how to move it.
+- For each notice that matches a snap, its details are read from ubuntu.com and cached for
+  30 days. Only the notice's ID is sent.
 - Ubuntu archive and security data is cached for 24 hours in
   `~/.cache/snap-maintainer` (about 20 MB per Ubuntu release and architecture).
   The archive's Contents index, which says which files each package ships, is kept

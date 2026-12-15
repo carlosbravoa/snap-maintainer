@@ -169,28 +169,156 @@ def test_match_notices_inferred_uses_upload_date():
     assert [h[0]["usn"] for h in match_notices(NOTICES, srcs, uploaded, "noble", [])] == ["USN-3-1"]
 
 
+REPO = {"owner": "o", "name": "n", "default_branch": "main", "snapcraft_yaml": "snap/snapcraft.yaml"}
+BASE_YAML = "name: n\nversion: '1.0'\nwebsite: https://old\nparts: {app: {plugin: nil, source: .}}\n"
+
+
 def _commits(*dates):
-    return json.dumps([{"sha": f"{i:040x}", "commit": {"committer": {"date": d}, "message": "m"}}
+    return json.dumps([{"sha": f"{i:040x}", "parents": [{"sha": f"{i + 1:040x}"}],
+                        "commit": {"committer": {"date": d}, "message": "m"}}
                        for i, d in enumerate(dates)])
 
 
-def _source(monkeypatch, out):
-    monkeypatch.setattr(checks.repo_mod, "run_gh", lambda args: (0, out))
-    repo = {"owner": "o", "name": "n", "default_branch": "main"}
-    sy = types.SimpleNamespace(version=None)
-    targets = [{"risk": "stable", "revision": 5, "uploaded": "2026-10-27T20:04:26Z"}]
-    return checks.source_reasons(repo, sy, targets)
+def _source(monkeypatch, commits, changed=("src/main.c",), yaml=BASE_YAML, published=None,
+            before=BASE_YAML, n=None):
+    """source_reasons() for a snap uploaded on 2026-10-27, with gh faked."""
+    def run_gh(args):
+        path = next(a for a in args if a.startswith("repos/"))
+        if "/compare/" in path:
+            return 0, json.dumps({"n": n or len(changed), "files": list(changed)})
+        if "/contents/" in path:
+            return 0, before
+        return 0, commits
+    monkeypatch.setattr(checks.repo_mod, "run_gh", run_gh)
+    targets = [{"risk": "stable", "revision": 5, "uploaded": "2026-10-27T20:04:26Z",
+                "version": published}]
+    notes: list = []
+    return checks.source_reasons(REPO, snapcraft_yaml.parse(yaml), targets, notes), notes
 
 
-def test_source_commit_soon_after_upload_warns(monkeypatch):
-    [r] = _source(monkeypatch, _commits("2026-10-27T20:46:29Z"))
-    assert r["warning"] == ("1 commit(s) after the upload: last commit at 2026-10-27 20:46 UTC, "
-                            "snap uploaded at 2026-10-27 20:04 UTC")
+LATER = _commits("2026-11-02T09:00:00Z", "2026-10-27T20:46:29Z")
 
 
-def test_source_commit_long_after_upload_no_warning(monkeypatch):
-    [r] = _source(monkeypatch, _commits("2026-11-02T09:00:00Z", "2026-10-27T20:46:29Z"))
-    assert "warning" not in r
+def test_source_commit_soon_after_upload_is_a_note(monkeypatch):
+    reasons, [note] = _source(monkeypatch, _commits("2026-10-27T20:46:29Z"))
+    assert reasons == []
+    assert note == ("1 commit(s) within a day of the upload, probably what was uploaded: last "
+                    "commit at 2026-10-27 20:46 UTC, snap uploaded at 2026-10-27 20:04 UTC")
+
+
+def test_source_commit_long_after_upload_counts(monkeypatch):
+    [r], notes = _source(monkeypatch, LATER)
+    assert r["detail"].startswith("2 commit(s)") and notes == []
+
+
+def test_source_docs_and_tests_only_is_a_note(monkeypatch):
+    # hello-nginx
+    changed = [".gitignore", "AGENTS.md", "README.md", "docs/deploying.md", "tests/ec2.sh"]
+    reasons, [note] = _source(monkeypatch, LATER, changed)
+    assert reasons == [] and "only docs, tests, CI or store files" in note
+    assert _source(monkeypatch, LATER, changed + ["src/a.c"])[0]
+    # the file list is cut at 300, so it can't be trusted
+    assert _source(monkeypatch, LATER, changed, n=300)[0]
+
+
+def test_source_links_only_is_a_note(monkeypatch):
+    # paint98
+    changed = ["snap/snapcraft.yaml"]
+    reasons, [note] = _source(monkeypatch, LATER, changed, BASE_YAML.replace("old", "new"))
+    assert reasons == [] and "only links" in note
+    assert _source(monkeypatch, LATER, changed, BASE_YAML + "confinement: strict\n")[0]
+
+
+def test_source_version_direction(monkeypatch):
+    # void-arcade: the published version is newer than the repo's
+    reasons, [note] = _source(monkeypatch, "[]", published="2.1.1")
+    assert reasons == [] and "wasn't pushed" in note
+    [r], notes = _source(monkeypatch, "[]", published="0.9")
+    assert r["detail"] == "repo declares version 1.0, stable has 0.9" and notes == []
+    assert _source(monkeypatch, "[]", published="abc123")[0]  # can't be ordered
+
+
+def test_affects_snap_respects_what_parts_package():
+    sy = snapcraft_yaml.parse("parts: {a: {plugin: dump, source: docs/site}, b: {source: .}}")
+    assert checks.affects_snap("docs/site/index.html", sy)
+    assert not checks.affects_snap("docs/other.md", sy)
+    assert checks.affects_snap("src/docs/help.md", sy)
+    whole = snapcraft_yaml.parse("parts: {a: {plugin: dump, source: ./}}")
+    assert checks.affects_snap("README.md", whole)
+
+
+def test_parse_details():
+    d = usn.parse_details({"summary": "Crash\nin it", "cves_ids": ["CVE-2", "CVE-1"],
+        "release_packages": {"noble": [
+            {"name": "gcc-14", "is_source": True, "is_visible": None, "source_link": None},
+            {"name": "gcc-14", "is_source": False, "is_visible": True,
+             "source_link": "https://launchpad.net/ubuntu/+source/gcc-14"},
+            {"name": "libgomp1", "is_source": False, "is_visible": False,
+             "source_link": "https://launchpad.net/ubuntu/+source/gcc-14"}]}})
+    assert d == {"summary": "Crash in it", "cves": ["CVE-1", "CVE-2"],
+                 "listed": {"noble": {"gcc-14": ["gcc-14"]}}}
+
+
+def test_notice_covers():
+    shipped = {"libgomp1": ["usr/lib/libgomp.so.1"], "gcc-14": ["usr/bin/gcc-14"],
+               "nghttp2": ["usr/share/doc/nghttp2/copyright"], "libnghttp2-14": ["usr/lib/libng.so"]}
+    assert checks.notice_covers(["libgomp1"], ["libgomp1"], shipped, None) is True
+    assert checks.notice_covers(["libgomp1"], ["gcc-14"], shipped, None) is False
+    # a metapackage stands in for the library, so it says nothing
+    assert checks.notice_covers(["libnghttp2-14"], ["nghttp2"], shipped, None) is None
+    assert checks.notice_covers(["libgomp1"], [], shipped, None) is None
+    # named and staged, but dropped from the snap
+    assert checks.notice_covers(["libgomp1", "gcc-14"], ["gcc-14"], shipped,
+                                ["usr/lib/libgomp.so.1"]) is False
+
+
+def test_urgency():
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    r = {"severity": "Medium", "source": "nginx", "binaries": ["nginx"], "covers": True,
+         "listed": ["nginx"], "issued": "2026-12-01T00:00:00Z"}
+
+    def level(roots=(), **kw):
+        return checks.urgency({**r, **kw}, set(roots), now)[0]
+
+    assert level() == "later"
+    assert level(["nginx"]) == "now"
+    assert level(severity="High") == "now"
+    assert level(issued="2026-10-01T00:00:00Z") == "now"
+    # the notice names other packages: never urgent by age or staging, only by severity
+    assert level(["nginx"], covers=False, issued="2026-10-01T00:00:00Z") == "later"
+    assert level(covers=False, severity="Critical") == "now"
+
+
+def test_details_failure_keeps_the_notice(monkeypatch):
+    def boom(*a, **k):
+        raise OSError("offline")
+    monkeypatch.setattr(usn, "details", boom)
+    reasons = [{"usn": "USN-1-1", "source": "nginx", "binaries": ["nginx"], "arches": ["amd64"]}]
+    notes: list = []
+    checks.add_details(reasons, "noble", {"amd64": None}, False, notes)
+    assert reasons[0]["covers"] is None and "USN-1-1" in notes[0]
+
+
+def test_verdicts(monkeypatch):
+    target = {"track": "latest", "risk": "stable", "arch": "amd64", "revision": 1,
+              "version": "1.0", "released_at": "2026-10-27T20:04:26Z"}
+    monkeypatch.setattr(checks.store, "public_info",
+                        lambda n: types.SimpleNamespace(channels=[types.SimpleNamespace(**target)]))
+    monkeypatch.setattr(checks.store, "revisions", lambda n: {})
+    monkeypatch.setattr(checks.repo_mod, "run_gh", lambda a: (0, BASE_YAML))
+    monkeypatch.setattr(checks, "upstream_reasons", lambda *a: [])
+
+    def verdict(security, source):
+        monkeypatch.setattr(checks, "security_reasons", lambda *a: [
+            {"kind": "security", "urgency": u} for u in security])
+        monkeypatch.setattr(checks, "source_reasons", lambda *a: [{"kind": "source"}] * source)
+        return checks.check_snap({"name": "n", "status": "ok", "repo": REPO})["verdict"]
+
+    assert verdict(["later", "now"], 1) == checks.VERDICT_REBUILD
+    assert verdict(["later"], 1) == checks.VERDICT_UPDATE
+    assert verdict(["later"], 0) == checks.VERDICT_LATER
+    assert verdict([], 0) == checks.VERDICT_OK
 
 
 LISTING = """\
