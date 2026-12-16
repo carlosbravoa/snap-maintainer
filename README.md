@@ -84,7 +84,7 @@ themselves, so it takes a few minutes. Later runs use a cache.
 | Command | What it does |
 |---|---|
 | `discover [snaps...]` | Lists the snaps registered to your account, their channels, source repos and builders, and saves them to the inventory. Prompts for a repo it can't find (`--no-input` to skip). |
-| `check [snaps...]` | Gives each snap a verdict, `rebuild`, `update`, `next release` or `up to date`, with the reasons. `-v` shows every notice with its CVEs, summary and link, and every commit and note; `--refresh` re-downloads cached Ubuntu data. |
+| `check [snaps...]` | Gives each snap a verdict, `rebuild`, `promote`, `update`, `next release` or `up to date`, with the reasons. `-v` shows every notice with its CVEs, summary and link, and every commit and note; `--refresh` re-downloads cached Ubuntu data. |
 | `plan [snaps...]` | Shows the steps to rebuild and release every snap that needs it, or just the named ones. `--all` includes snaps that are up to date or can wait for their next release; `--markdown` and `--json` print it for an issue, an agent or a script. Runs nothing. |
 | `show [--json]` | Prints the inventory without contacting anything. |
 | `set-repo <snap> <url>` | Sets a snap's source repo by hand. |
@@ -255,6 +255,12 @@ builds. The candidates that weren't chosen are kept in the inventory.
 | Security | `rebuild` or `next release` | A [Ubuntu Security Notice](https://ubuntu.com/security/notices) fixes a package the snap stages, and the fix is in the public Ubuntu archive. |
 | Source | `update` | The repo has commits since the revision was uploaded, or `snapcraft.yaml` declares a different version. |
 | Upstream | `update` | A part's git source has a newer tag than its `source-tag`, or new commits on the branch it tracks (GitHub only). |
+
+When the verdict would be `rebuild` or `update`, `check` also looks at newer revisions
+in `candidate`, `beta` and `edge`. If one has nothing pending, the verdict is `promote`
+instead, and `plan` gives the `snapcraft release` command rather than the build steps.
+A revision that still has anything pending, or that can't be fully checked, isn't
+suggested.
 
 A security fix means `rebuild` when any of these is true, and `next release` otherwise:
 

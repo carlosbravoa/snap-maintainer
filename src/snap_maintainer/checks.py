@@ -10,6 +10,9 @@ Signals, most urgent first:
             the snap (docs, tests, CI), or that are probably the uploaded one, are notes
   upstream  a part pulls a remote git source that has moved on (newer tag than
             the pinned source-tag, or new commits on the tracked branch)
+
+When those call for work now, newer revisions in less stable channels are checked the
+same way: if one is clean, the snap needs promoting, not rebuilding.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from snap_maintainer import archive, debver, manifests, repo as repo_mod, snapcr
 RISK_ORDER = ("stable", "candidate", "beta", "edge")
 
 VERDICT_REBUILD = "rebuild"  # urgent security fixes waiting
+VERDICT_PROMOTE = "promote"  # a newer revision in a less stable channel is already clean
 VERDICT_UPDATE = "update-available"  # new code or upstream release
 VERDICT_LATER = "rebuild-later"  # only security fixes that can wait for the next release
 VERDICT_OK = "up-to-date"
@@ -81,6 +85,32 @@ def reference_targets(channels: list[dict], revisions: dict[int, dict]) -> list[
     for arch, c in sorted(best.items()):
         rev = revisions.get(c["revision"], {})
         out.append({**c, "uploaded": rev.get("uploaded") or c.get("released_at")})
+    return out
+
+
+def newer_targets(channels: list[dict], revisions: dict[int, dict],
+                  targets: list[dict]) -> list[list[dict]]:
+    """What ``targets`` would become by promoting the newer revisions of each less stable
+    channel, most stable channel first. Architectures with nothing newer there keep
+    their current revision."""
+    out, seen = [], set()
+    for risk in RISK_ORDER[1:]:
+        there = {c["arch"]: c for c in channels if c["risk"] == risk and c.get("revision")
+                 and c["track"] == targets[0]["track"]}
+        after = []
+        for t in targets:
+            c = there.get(t["arch"])
+            if c and c["revision"] > t["revision"]:
+                uploaded = revisions.get(c["revision"], {}).get("uploaded") or c.get("released_at")
+                after.append({**c, "uploaded": uploaded})
+            else:
+                after.append(dict(t))
+        key = tuple(t["revision"] for t in after)
+        if key == tuple(t["revision"] for t in targets) or key in seen:
+            continue
+        seen.add(key)
+        if all(t.get("uploaded") for t in after):
+            out.append(after)
     return out
 
 
@@ -427,6 +457,8 @@ def source_reasons(repo: dict, sy, targets: list[dict], notes: list[str]) -> lis
                 notes.append(f"{reason['detail']}, but they change {what}")
             else:
                 reasons.append(reason)
+    else:
+        notes.append(f"couldn't list the commits on {repo['default_branch']}")
     if sy.version and ref.get("version") and sy.version != ref["version"]:
         if repo_is_behind(sy.version, ref["version"]):
             notes.append(f"{ref['risk']} has {ref['version']}, but the repo declares the older "
@@ -511,12 +543,39 @@ def upstream_reasons(sy, targets: list[dict], notes: list[str]) -> list[dict]:
                 "detail": f"part '{src.part}' tracks {src.branch or 'the default branch'}, "
                           f"which has {n}{'+' if n == 100 else ''} new commit(s) since {since[:10]}",
             })
+        elif code != 0:
+            notes.append(f"{label}: couldn't list commits")
     return reasons
 
 
 def lacks_manifest(targets: list[dict] | None) -> bool:
     """Whether a published revision was seen to have no build manifest."""
     return any(t.get("security_method") == "contents" for t in targets or [])
+
+
+def find_promotion(name: str, repo: dict, sy, channels: list[dict], revisions: dict[int, dict],
+                   targets: list[dict]) -> list[dict] | None:
+    """The newer revisions to promote when that alone would leave nothing to do, or None.
+
+    Anything that couldn't be verified counts against promoting."""
+    for after in newer_targets(channels, revisions, targets):
+        notes: list[str] = []
+        try:
+            # one at a time for the source: each has its own version and upload time
+            if (security_reasons(name, sy, after, False, notes)
+                    or any(source_reasons(repo, sy, [t], notes) for t in after)
+                    or upstream_reasons(sy, after, notes)):
+                continue
+        except Exception:  # can't vouch for it; the rebuild advice still stands
+            continue
+        if any("couldn't" in n for n in notes):
+            continue
+        return [{"arch": new["arch"], "revision": new["revision"], "version": new.get("version"),
+                 "track": new["track"], "risk": new["risk"], "to_risk": old["risk"],
+                 "from_version": old.get("version"), "uploaded": new["uploaded"],
+                 "security_method": new.get("security_method")}
+                for old, new in zip(targets, after) if new["revision"] != old["revision"]]
+    return None
 
 
 def check_snap(entry: dict, refresh: bool = False) -> dict:
@@ -587,4 +646,8 @@ def check_snap(entry: dict, refresh: bool = False) -> dict:
         result["verdict"] = VERDICT_LATER
     elif not any(n.startswith("check failed") for n in notes):
         result["verdict"] = VERDICT_OK
+    if result["verdict"] in (VERDICT_REBUILD, VERDICT_UPDATE):
+        promote = find_promotion(entry["name"], repo, sy, entry["channels"], revs, targets)
+        if promote:
+            result["verdict"], result["promote"] = VERDICT_PROMOTE, promote
     return result

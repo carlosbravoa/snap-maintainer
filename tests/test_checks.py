@@ -410,3 +410,53 @@ def test_match_notices_build_time_counts_notices_before_upload():
     # built before USN-2-1 was issued, uploaded after it: the build can't have the fix
     built = datetime(2025, 12, 31, tzinfo=timezone.utc)
     assert [h[0]["usn"] for h in match_notices(NOTICES, srcs, built, "noble", [])] == ["USN-2-1", "USN-3-1"]
+
+
+def _promotion(monkeypatch, channels, clean, note=None):
+    """check_snap() where only the revisions in ``clean`` have nothing pending."""
+    chans = [types.SimpleNamespace(track="latest", risk=risk, arch=arch, revision=rev,
+                                   version="1.0", released_at="2026-10-27T20:04:26Z")
+             for risk, arch, rev in channels]
+    monkeypatch.setattr(checks.store, "public_info", lambda n: types.SimpleNamespace(channels=chans))
+    monkeypatch.setattr(checks.store, "revisions", lambda n: {})
+    monkeypatch.setattr(checks.repo_mod, "run_gh", lambda a: (0, BASE_YAML))
+    monkeypatch.setattr(checks, "upstream_reasons", lambda *a: [])
+    monkeypatch.setattr(checks, "source_reasons", lambda *a: [])
+
+    def security(name, sy, targets, refresh, notes):
+        if note:
+            notes.append(note)
+        return [{"kind": "security", "urgency": "now"} for t in targets if t["revision"] not in clean]
+    monkeypatch.setattr(checks, "security_reasons", security)
+    res = checks.check_snap({"name": "n", "status": "ok", "repo": REPO})
+    return res["verdict"], [(p["arch"], p["revision"], p["risk"], p["to_risk"])
+                            for p in res.get("promote", [])]
+
+
+def test_promote_a_clean_newer_revision(monkeypatch):
+    chans = [("stable", "amd64", 6), ("edge", "amd64", 7)]
+    assert _promotion(monkeypatch, chans, {7}) == (
+        checks.VERDICT_PROMOTE, [("amd64", 7, "edge", "stable")])
+    assert _promotion(monkeypatch, chans, set()) == (checks.VERDICT_REBUILD, [])
+    assert _promotion(monkeypatch, chans, {6, 7}) == (checks.VERDICT_OK, [])
+    # an older revision left behind in edge is never suggested
+    assert _promotion(monkeypatch, [("stable", "amd64", 6), ("edge", "amd64", 5)], {5}) == (
+        checks.VERDICT_REBUILD, [])
+
+
+def test_promote_prefers_the_most_stable_clean_channel(monkeypatch):
+    chans = [("stable", "amd64", 6), ("candidate", "amd64", 7), ("edge", "amd64", 8)]
+    assert _promotion(monkeypatch, chans, {7, 8})[1] == [("amd64", 7, "candidate", "stable")]
+    assert _promotion(monkeypatch, chans, {8})[1] == [("amd64", 8, "edge", "stable")]
+
+
+def test_promote_must_fix_every_arch(monkeypatch):
+    chans = [("stable", "amd64", 6), ("stable", "arm64", 5), ("edge", "amd64", 7)]
+    assert _promotion(monkeypatch, chans, {7}) == (checks.VERDICT_REBUILD, [])
+    assert _promotion(monkeypatch, chans, {5, 7})[1] == [("amd64", 7, "edge", "stable")]
+
+
+def test_promote_needs_a_complete_check(monkeypatch):
+    chans = [("stable", "amd64", 6), ("edge", "amd64", 7)]
+    assert _promotion(monkeypatch, chans, {7}, "amd64 r7: couldn't inspect the published snap") == (
+        checks.VERDICT_REBUILD, [])

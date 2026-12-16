@@ -10,7 +10,7 @@ import platform
 
 from snap_maintainer import checks, usn
 
-NEEDS_WORK = (checks.VERDICT_REBUILD, checks.VERDICT_UPDATE)
+NEEDS_WORK = (checks.VERDICT_REBUILD, checks.VERDICT_PROMOTE, checks.VERDICT_UPDATE)
 
 _HOST_ARCH = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "armhf", "ppc64le": "ppc64el",
               "s390x": "s390x", "riscv64": "riscv64"}
@@ -22,6 +22,38 @@ def host_arch() -> str:
 
 def _channel(t: dict) -> str:
     return t["risk"] if t["track"] == "latest" else f"{t['track']}/{t['risk']}"
+
+
+def promote_commands(name: str, promote: list[dict]) -> list[str]:
+    """One ``snapcraft release`` per revision and channel."""
+    return list(dict.fromkeys(
+        f"snapcraft release {name} {r['revision']} {_channel({**r, 'risk': r['to_risk']})}"
+        for r in promote))
+
+
+def promote_text(promote: list[dict]) -> str:
+    return ", ".join(f"r{r['revision']} ({_channel(r)}, {r['arch']})" for r in promote)
+
+
+def _add_promotion(p: dict, promote: list[dict]) -> None:
+    """Fill in the steps and notes for releasing revisions that are already in the store."""
+    name = p["snap"]
+    p["steps"] += [
+        _step("Test the newer revision, if you haven't yet",
+              list(dict.fromkeys(f"sudo snap refresh {name} --channel={r['track']}/{r['risk']}"
+                                 for r in promote))),
+        _step(f"Promote it to {p['channels']}", promote_commands(name, promote)),
+        _step(f"Confirm {p['channels']} is clean", [f"snap-maintainer check {name}"]),
+    ]
+    p["notes"].append(f"No rebuild is needed: {promote_text(promote)} is newer than the published "
+                      "revision and has nothing pending.")
+    for old, new in sorted({(r["from_version"], r["version"]) for r in promote
+                            if r["from_version"] and r["version"]
+                            and r["from_version"] != r["version"]}):
+        p["notes"].append(f"This also moves users from version {old} to {new}.")
+    if checks.lacks_manifest(promote):
+        p["notes"].append("The newer revision has no build manifest, so its security result "
+                          "is an estimate.")
 
 
 def _why(res: dict) -> list[str]:
@@ -94,6 +126,10 @@ def plan(entry: dict) -> dict:
         "steps": [],
         "notes": [],
     }
+    p["promote"] = res.get("promote")
+    if p["promote"]:
+        _add_promotion(p, p["promote"])
+        return p
     steps, notes = p["steps"], p["notes"]
 
     if res.get("repo_behind"):
@@ -202,7 +238,7 @@ def plans(snaps: dict[str, dict], names: list[str] | None = None,
         verdict = (snaps[name].get("update_check") or {}).get("verdict")
         if names or include_all or verdict in NEEDS_WORK:
             out.append(plan(snaps[name]))
-    order = [checks.VERDICT_REBUILD, checks.VERDICT_UPDATE, checks.VERDICT_LATER]
+    order = [*NEEDS_WORK, checks.VERDICT_LATER]
     return sorted(out, key=lambda p: (order.index(p["verdict"]) if p["verdict"] in order else 9,
                                       p["snap"]))
 
@@ -225,8 +261,8 @@ def to_markdown(items: list[dict]) -> str:
                              + (f" {', '.join(n['cves'])}" if n["cves"] else ""))
             lines.append("")
         builder = p["builder_detail"] or p["builder"]
-        lines += [f"Builder: {p['builder']} ({builder})  ",
-                  f"Release to: `{p['channels']}` for {', '.join(p['arches'])}"
+        lines += ([] if p["promote"] else [f"Builder: {p['builder']} ({builder})  "])
+        lines += [f"Release to: `{p['channels']}` for {', '.join(p['arches'])}"
                   + (f"  \nRepo: {p['repo']}" if p["repo"] else ""), ""]
         for i, s in enumerate(p["steps"], 1):
             lines.append(f"{i}. {s['title']}")

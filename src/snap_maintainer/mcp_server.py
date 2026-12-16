@@ -23,8 +23,9 @@ anything itself.
 
 Typical flow:
 1. get_inventory: see what's known. If it's empty, run discover_snaps.
-2. check_snaps: verdicts per snap (rebuild for urgent security fixes, update for
-   unreleased changes, rebuild-later for fixes that can wait for the next release,
+2. check_snaps: verdicts per snap (rebuild for urgent security fixes, update-available for
+   unreleased changes, promote when a newer revision in a less stable channel is already
+   clean and only needs releasing, rebuild-later for fixes that can wait for the next release,
    up-to-date). The first run can take a few minutes.
 3. rebuild_plan: step-by-step commands to rebuild and release the snaps that need it.
 
@@ -99,7 +100,7 @@ def _check_result(name: str, res: dict) -> dict[str, Any]:
         else:
             reasons.append({k: r[k] for k in ("kind", "detail", "commits") if k in r})
     return {"snap": name, "verdict": res.get("verdict"), "published": res.get("targets"),
-            "reasons": reasons, "notes": res.get("notes", [])}
+            "promote": res.get("promote"), "reasons": reasons, "notes": res.get("notes", [])}
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
@@ -158,7 +159,9 @@ async def discover_snaps(snaps: list[str] | None = None, ctx: Context | None = N
 async def check_snaps(snaps: list[str] | None = None, refresh: bool = False,
                       ctx: Context | None = None) -> dict[str, Any]:
     """Decide which snaps need a rebuild (security fixes for packages they stage) or a new
-    release (unreleased commits, version bump, newer upstream), with the reasons. Saves
+    release (unreleased commits, version bump, newer upstream), with the reasons. When a
+    newer revision in a less stable channel already fixes everything, the verdict is
+    promote, with the revisions to release in "promote". Saves
     the verdicts to the inventory. Snaps in no_manifest were built without
     SNAPCRAFT_BUILD_INFO=1, so their security results are estimates. Downloads Ubuntu archive/security data and published
     snaps on first use, so it can take a few minutes; later runs are faster.
@@ -181,7 +184,7 @@ async def check_snaps(snaps: list[str] | None = None, refresh: bool = False,
             results.append(_check_result(name, entry["update_check"]))
         if ctx is not None:
             await ctx.report_progress(len(names), len(names), "done")
-    order = [checks.VERDICT_REBUILD, checks.VERDICT_UPDATE, checks.VERDICT_LATER,
+    order = [*hints.NEEDS_WORK, checks.VERDICT_LATER,
              checks.VERDICT_UNKNOWN,
              checks.VERDICT_UNPUBLISHED, checks.VERDICT_OK]
     results.sort(key=lambda r: (order.index(r["verdict"]) if r["verdict"] in order else 9, r["snap"]))
@@ -206,7 +209,8 @@ def rebuild_plan(snaps: list[str] | None = None, include_up_to_date: bool = Fals
     workflow commands.
 
     Args:
-        snaps: only these snap names (default: every snap whose last check says rebuild or update)
+        snaps: only these snap names (default: every snap whose last check says rebuild,
+            promote or update)
         include_up_to_date: also include snaps that are up to date or can wait for their
             next release
         format: markdown (readable checklist) or json (structured steps)

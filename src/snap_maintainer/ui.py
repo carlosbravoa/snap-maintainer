@@ -12,7 +12,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.table import Table
 from rich.text import Text
 
-from snap_maintainer import builders, checks
+from snap_maintainer import builders, checks, hints
 from snap_maintainer.preflight import Check
 
 out = Console()
@@ -20,6 +20,7 @@ err = Console(stderr=True)
 
 VERDICT_STYLE = {
     checks.VERDICT_REBUILD: ("bold white on red", "REBUILD", "red"),
+    checks.VERDICT_PROMOTE: ("bold white on blue", "PROMOTE", "blue"),
     checks.VERDICT_UPDATE: ("bold black on yellow", "UPDATE", "yellow"),
     checks.VERDICT_LATER: ("bold black on cyan", "NEXT RELEASE", "cyan"),
     checks.VERDICT_OK: ("bold black on green", "UP TO DATE", "green"),
@@ -403,6 +404,11 @@ def _detail_panel(name: str, res: dict, verbose: bool) -> Panel | None:
         extra = len(r.get("commits") or []) - limit
         if extra > 0:
             grid.add_row("", Text(f"+ {extra} more commit(s)", style="grey50"))
+    if promote := res.get("promote"):
+        grid.add_row(Text("↑ promote", style="blue"), Group(
+            Text(f"{hints.promote_text(promote)} has nothing pending: release it, no rebuild needed"),
+            *(Text.assemble(("$ ", "grey50"), (c, "cyan"))
+              for c in hints.promote_commands(name, promote))))
     for n in notes:
         grid.add_row(Text("ℹ note", style="blue"), Text(n, style="grey50"))
     if grid.row_count:
@@ -448,7 +454,8 @@ def _plan_panel(p: dict, build: dict | None) -> Panel:
             more = f" +{len(n['cves']) - 2}" if len(n["cves"]) > 2 else ""
             line.append(f"  {', '.join(n['cves'][:2])}{more}", style="grey50")
         grid.add_row("notices" if i == 0 else "", line)
-    grid.add_row("builds via", build_cell(build))
+    if not p["promote"]:
+        grid.add_row("builds via", build_cell(build))
     target = Text(p["channels"], style="bold").append(f"  {' '.join(p['arches'])}", style="grey50")
     if p["published_version"]:
         target.append(f"  now {p['published_version']}", style="grey50")

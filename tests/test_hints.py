@@ -103,3 +103,19 @@ def test_plan_warns_when_the_repo_is_behind():
     p = hints.plan(e)
     assert "would be a downgrade" in p["notes"][0]
     assert not any("No code changes" in n for n in p["notes"])
+
+
+def test_promote_plan_releases_instead_of_building():
+    e = _entry(verdict=checks.VERDICT_PROMOTE, arches=("amd64", "arm64"))
+    e["update_check"]["promote"] = [
+        {"arch": a, "revision": r, "version": "2.3.0", "from_version": "2.2.0", "track": "latest",
+         "risk": "edge", "to_risk": "stable", "security_method": "manifest"}
+        for a, r in (("amd64", 7), ("arm64", 8))]
+    [p] = hints.plans({"demo": e})
+    assert _commands(p) == ["sudo snap refresh demo --channel=latest/edge",
+                            "snapcraft release demo 7 stable", "snapcraft release demo 8 stable",
+                            "snap-maintainer check demo"]
+    assert "No rebuild is needed" in p["notes"][0]
+    assert "from version 2.2.0 to 2.3.0" in p["notes"][1]
+    md = hints.to_markdown([p])
+    assert "## demo (promote)" in md and "Builder:" not in md

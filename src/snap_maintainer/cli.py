@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     pl = sub.add_parser("plan", help="show how to rebuild and release snaps that need it "
                                      "(runs nothing)")
     pl.add_argument("snaps", nargs="*", help="only these snaps (default: every snap whose "
-                                             "last check says rebuild or update)")
+                                             "last check says rebuild, promote or update)")
     pl.add_argument("--all", action="store_true", help="include snaps that are up to date "
                                                       "or can wait for their next release")
     fmt = pl.add_mutually_exclusive_group()
